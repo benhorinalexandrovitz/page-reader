@@ -1,0 +1,10 @@
+{
+  "name": "page-reader",
+  "private": true,
+  "type": "module",
+  "description": "Reads public web pages in a real browser and returns their text",
+  "dependencies": {
+    "playwright-core": "1.65.1",
+    "turndown": "7.2.5"
+  }
+}
