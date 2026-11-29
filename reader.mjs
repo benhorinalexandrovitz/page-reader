@@ -9,16 +9,17 @@ const TURNDOWN = readFileSync(require.resolve("turndown/lib/turndown.browser.umd
 const SERVER = (process.env.READER_URL || "").trim();
 const SECRET = (process.env.READER_SECRET || "").trim();
 const PARALLEL = 3;
-const MAX_RUN_MS = 6 * 60000;
+const MAX_RUN_MS = 6 * 60000;   // אחרי זה לא מתחילים דפים חדשים (מה שלא נקרא חוזר לתור בשרת)
+const PAGE_MS = 40000;          // זמן מקסימלי לדף אחד
 
 if (!SERVER || !SECRET) { console.log("missing READER_URL / READER_SECRET"); process.exit(1); }
 
-async function api(what, body) {
+async function api(what, body, timeoutMs = 170000) {
   const res = await fetch(`${SERVER}?worker=${what}`, {
     method: body ? "POST" : "GET",
     headers: { "x-worker-secret": SECRET, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(170000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`server ${res.status}`);
   return await res.json();
@@ -54,17 +55,17 @@ async function read(job) {
   const page = await (await ctx()).newPage();
   const out = { id: job.id, final_url: "", status_code: 0, markdown: "" };
   try {
-    const res = await page.goto(job.url, { waitUntil: "domcontentloaded", timeout: 45000 });
+    const res = await page.goto(job.url, { waitUntil: "domcontentloaded", timeout: 25000 });
     out.status_code = res?.status() || 0;
     if (isGoogle(job.url)) {
       // קישור של Google News: מחכים שהדפדפן יעבור לאתר של הכתבה
-      await page.waitForURL((u) => !/(^|\.)google\.com$/.test(u.hostname), { timeout: 20000 }).catch(() => {});
+      await page.waitForURL((u) => !/(^|\.)google\.com$/.test(u.hostname), { timeout: 12000 }).catch(() => {});
     } else {
-      const wait = Math.min(Math.max(Number(job.wait_ms) || 7000, 2000), 20000);
-      await page.waitForLoadState("networkidle", { timeout: wait + 5000 }).catch(() => {});
+      const wait = Math.min(Math.max(Number(job.wait_ms) || 7000, 2000), 15000);
+      await page.waitForLoadState("networkidle", { timeout: wait }).catch(() => {});
       await page.waitForTimeout(Math.round(wait / 3));
       // דף ביניים של "בודקים את הדפדפן": נותנים לו כמה שניות להסתיים מעצמו
-      for (let i = 0; i < 5 && /just a moment|checking your browser|רק רגע/i.test(await page.title().catch(() => "")); i++) await page.waitForTimeout(3000);
+      for (let i = 0; i < 3 && /just a moment|checking your browser|רק רגע/i.test(await page.title().catch(() => "")); i++) await page.waitForTimeout(3000);
       out.markdown = await page.evaluate((src) => {
         if (!window.TurndownService) (0, eval)(src);
         document.querySelectorAll("script,style,noscript,svg,iframe,template,header,footer,nav,[role=navigation],[role=banner],[role=contentinfo]").forEach((e) => e.remove());
@@ -83,6 +84,11 @@ async function read(job) {
   return out;
 }
 
+/** דף אחד, עם תקרת זמן קשיחה: דף שנתקע לא עוצר את כל השאר. */
+function readCapped(job) {
+  return Promise.race([read(job), new Promise((r) => setTimeout(() => r({ id: job.id, final_url: "", status_code: 0, markdown: "" }), PAGE_MS))]);
+}
+
 const started = Date.now();
 let pages = 0, empty = 0, rounds = 0;
 try {
@@ -90,11 +96,17 @@ try {
     const { jobs } = await api("jobs");
     if (!jobs?.length) break;
     rounds++;
-    const results = [];
-    for (let i = 0; i < jobs.length; i += PARALLEL) results.push(...await Promise.all(jobs.slice(i, i + PARALLEL).map(read)));
-    pages += results.length;
-    empty += results.filter((r) => !r.markdown && !r.final_url).length;
-    await api("results", { results });
+    // החדשים קודם (למשל בדיקה ידנית מדף הניהול), והתוצאות נשלחות לשרת אחרי כל קבוצה קטנה – לא בסוף
+    jobs.sort((a, b) => b.id - a.id);
+    for (let i = 0; i < jobs.length && Date.now() - started < MAX_RUN_MS; i += PARALLEL) {
+      const results = await Promise.all(jobs.slice(i, i + PARALLEL).map(readCapped));
+      pages += results.length;
+      empty += results.filter((r) => !r.markdown && !r.final_url).length;
+      // השרת שומר את התוצאות מיד ואז מטפל בהן. לא מחכים לטיפול אלא בקבוצה האחרונה (הוא ממשיך גם בהרצה המתוזמנת שלו)
+      const last = i + PARALLEL >= jobs.length;
+      if (last) await api("results", { results });
+      else await api("results", { results }, 20000).catch(() => {});
+    }
   }
 } finally {
   await browser?.close().catch(() => {});
