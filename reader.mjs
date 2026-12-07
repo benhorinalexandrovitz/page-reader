@@ -14,7 +14,17 @@ const PAGE_MS = 40000;          // זמן מקסימלי לדף אחד
 
 if (!SERVER || !SECRET) { console.log("missing READER_URL / READER_SECRET"); process.exit(1); }
 
-async function api(what, body, timeoutMs = 170000) {
+async function api(what, body, timeoutMs = 60000) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await apiOnce(what, body, timeoutMs); }
+    catch (e) {
+      if (attempt >= 3) throw e;
+      await new Promise((r) => setTimeout(r, 5000 * attempt)); // תקלה רגעית בשרת: מנסים שוב
+    }
+  }
+}
+
+async function apiOnce(what, body, timeoutMs) {
   const res = await fetch(`${SERVER}?worker=${what}`, {
     method: body ? "POST" : "GET",
     headers: { "x-worker-secret": SECRET, "Content-Type": "application/json" },
@@ -91,6 +101,7 @@ function readCapped(job) {
 
 const started = Date.now();
 let pages = 0, empty = 0, rounds = 0;
+const problems = [];
 try {
   while (Date.now() - started < MAX_RUN_MS) {
     const { jobs } = await api("jobs");
@@ -102,13 +113,16 @@ try {
       const results = await Promise.all(jobs.slice(i, i + PARALLEL).map(readCapped));
       pages += results.length;
       empty += results.filter((r) => !r.markdown && !r.final_url).length;
-      // השרת שומר את התוצאות מיד ואז מטפל בהן. לא מחכים לטיפול אלא בקבוצה האחרונה (הוא ממשיך גם בהרצה המתוזמנת שלו)
-      const last = i + PARALLEL >= jobs.length;
-      if (last) await api("results", { results });
-      else await api("results", { results }, 20000).catch(() => {});
+      // השרת שומר את התוצאות ועונה מיד; הטיפול בהן ממשיך אצלו ברקע
+      await api("results", { results }).catch((e) => { problems.push(String(e?.message || e)); });
     }
   }
+} catch (e) {
+  // תקלה בחיבור לשרת: לא מסמנים את הריצה ככושלת (המשימות חוזרות לתור וייקראו בריצה הבאה)
+  problems.push(String(e?.message || e));
 } finally {
   await browser?.close().catch(() => {});
 }
-console.log(`rounds=${rounds} pages=${pages} failed=${empty}`);
+console.log(`rounds=${rounds} pages=${pages} failed=${empty}${problems.length ? " problems=" + problems.slice(0, 3).join(" | ") : ""}`);
+// יציאה מפורשת: בלי זה תהליכים של הדפדפן נשארים פתוחים, והריצה נתקעת עד ש-GitHub עוצר אותה כ"נכשלה"
+process.exit(0);
